@@ -1,0 +1,297 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.0' }
+      - uses: actions/cache@v4
+        with: { path: ~/.android/debug.keystore, key: omi-key }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/cinematic/omi
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "CinematicOMI"
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.0.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.8.22' apply false
+          }
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+          android {
+            namespace 'com.cinematic.omi'
+            compileSdk 33
+            defaultConfig { applicationId 'com.cinematic.omi'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+            <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
+            <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+            <application android:label="Cinematic OMI" android:requestLegacyExternalStorage="true"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/cinematic/omi/MainActivity.kt <<'EOF'
+          package com.cinematic.omi
+
+          import android.app.*
+          import android.content.*
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.*
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.view.*
+          import android.widget.*
+          import org.json.*
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+            private val gold = Color.rgb(230, 184, 92)
+            private val prefs by lazy { getSharedPreferences("omi", 0) }
+            private lateinit var folders: JSONArray
+            private var cur = -1
+            private var videoTab = false
+            private val selected = mutableSetOf<String>()
+
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              folders = JSONArray(prefs.getString("data", "[]"))
+              cur = prefs.getInt("cur", -1)
+              if (cur >= folders.length()) cur = -1
+              askPermission()
+            }
+            private fun perms() = if (Build.VERSION.SDK_INT >= 33)
+              arrayOf("android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO")
+              else arrayOf("android.permission.READ_EXTERNAL_STORAGE", "android.permission.WRITE_EXTERNAL_STORAGE")
+            private fun allowed() = checkSelfPermission(perms()[0]) == 0
+            private fun askPermission() { if (!allowed()) requestPermissions(perms(), 9) }
+            override fun onRequestPermissionsResult(c: Int, p: Array<String>, r: IntArray) = show()
+
+            private fun save() = prefs.edit().putString("data", folders.toString()).putInt("cur", cur).apply()
+            private fun folder() = folders.getJSONObject(cur)
+            private fun items(f: JSONObject, video: Boolean): List<String> {
+              val a = f.getJSONArray("items")
+              return (0 until a.length()).map { a.getJSONObject(it) }.filter { it.getBoolean("v") == video }.map { it.getString("u") }
+            }
+            private fun addItem(f: JSONObject, uri: String, video: Boolean) {
+              if (uri !in items(f, video)) f.getJSONArray("items").put(JSONObject().put("u", uri).put("v", video))
+            }
+            private fun remove(uris: Collection<String>) {
+              val old = folder().getJSONArray("items")
+              val keep = JSONArray()
+              for (i in 0 until old.length()) if (old.getJSONObject(i).getString("u") !in uris) keep.put(old.getJSONObject(i))
+              folder().put("items", keep); selected.clear(); save(); show()
+            }
+
+            override fun onResume() {
+              super.onResume()
+              scan(); show()
+              if (prefs.getLong("since", 0) > 0) Handler(Looper.getMainLooper()).postDelayed({
+                scan(); prefs.edit().remove("since").apply(); show()
+              }, 3000)
+            }
+            private fun scan() {
+              val since = prefs.getLong("since", 0)
+              val id = prefs.getInt("shoot", -1)
+              if (since == 0L || id < 0 || id >= folders.length() || !allowed()) return
+              contentResolver.query(MediaStore.Files.getContentUri("external"), arrayOf("_id", "media_type"),
+                "date_added >= ? AND media_type IN (1,3) AND _data LIKE '%/DCIM/%' AND _data NOT LIKE '%Screenshot%'",
+                arrayOf(since.toString()), "date_added, _id")?.use {
+                while (it.moveToNext()) {
+                  val video = it.getInt(1) == 3
+                  val base = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                  addItem(folders.getJSONObject(id), ContentUris.withAppendedId(base, it.getLong(0)).toString(), video)
+                }
+              }
+              save()
+            }
+
+            private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+            private fun box(color: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(14).toFloat(); setStroke(dp(1), gold) }
+            private fun text(s: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+              text = s; textSize = size; setTextColor(color); gravity = Gravity.CENTER; setPadding(dp(8), dp(8), dp(8), dp(8))
+            }
+            private fun button(s: String, action: () -> Unit) = text(s, 18f, gold).apply {
+              background = box(Color.rgb(30, 24, 15)); setOnClickListener { action() }
+            }
+            private fun row(vararg views: View) = LinearLayout(this).apply {
+              views.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }) }
+            }
+            private fun grid(cols: Int, count: Int, cell: (Int) -> View) = GridView(this).apply {
+              numColumns = cols; verticalSpacing = dp(8); horizontalSpacing = dp(8)
+              val h = resources.displayMetrics.widthPixels / cols - dp(12)
+              adapter = object : BaseAdapter() {
+                override fun getCount() = count
+                override fun getItem(i: Int) = i
+                override fun getItemId(i: Int) = i.toLong()
+                override fun getView(i: Int, v: View?, p: ViewGroup?) = cell(i).apply { layoutParams = AbsListView.LayoutParams(-1, h) }
+              }
+            }
+            private fun load(view: ImageView, uri: String) = thread {
+              try {
+                val u = Uri.parse(uri)
+                val bmp = if (Build.VERSION.SDK_INT >= 29) contentResolver.loadThumbnail(u, android.util.Size(400, 400), null)
+                else if (uri.contains("/video/")) MediaStore.Video.Thumbnails.getThumbnail(contentResolver, ContentUris.parseId(u), 1, null)
+                else MediaStore.Images.Thumbnails.getThumbnail(contentResolver, ContentUris.parseId(u), 1, null)
+                runOnUiThread { view.setImageBitmap(bmp) }
+              } catch (e: Exception) { }
+            }
+            private fun tile(uri: String, label: String) = FrameLayout(this).apply {
+              background = box(Color.rgb(23, 19, 13)); setPadding(dp(2), dp(2), dp(2), dp(2))
+              if (uri.isNotEmpty()) {
+                val img = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+                addView(img); load(img, uri)
+              }
+              addView(text(label, 16f).apply { setShadowLayer(8f, 0f, 0f, Color.BLACK) }, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+            }
+            private fun icon(n: String) = when {
+              Regex("wedding|shadi|shaadi|vivah|lagna|शादी|विवाह|लग्न", RegexOption.IGNORE_CASE).containsMatchIn(n) -> "💍"
+              Regex("baby|बेबी", RegexOption.IGNORE_CASE).containsMatchIn(n) -> "👶"
+              Regex("birth|bday|जन्म", RegexOption.IGNORE_CASE).containsMatchIn(n) -> "🎂"
+              else -> n.take(1).uppercase()
+            }
+
+            private fun show() {
+              val root = LinearLayout(this).apply { orientation = 1; setBackgroundColor(Color.BLACK); setPadding(dp(10), dp(10), dp(10), dp(10)); fitsSystemWindows = true }
+              if (cur < 0) {
+                root.addView(text("Cinematic\nOMI", 30f, gold))
+                root.addView(button("+ Add New Shoot") { askName("") { n ->
+                  folders.put(JSONObject().put("name", n).put("items", JSONArray())); save(); show() } })
+                root.addView(grid(2, folders.length()) { i ->
+                  val f = folders.getJSONObject(i)
+                  val cover = f.optString("cover")
+                  tile(cover, (if (cover.isEmpty()) icon(f.getString("name")) + "\n" else "") + f.getString("name") +
+                    "\n📷 " + items(f, false).size + "   🎥 " + items(f, true).size).apply {
+                    setOnClickListener { cur = i; videoTab = false; save(); show() } }
+                }, LinearLayout.LayoutParams(-1, 0, 1f))
+              } else {
+                val f = folder()
+                root.addView(row(button("‹ Back") { back() }, text(f.getString("name"), 20f, gold), button("⋮") { menu() }))
+                root.addView(row(
+                  button((if (!videoTab) "● " else "") + "Photos (" + items(f, false).size + ")") { videoTab = false; selected.clear(); show() },
+                  button((if (videoTab) "● " else "") + "Videos (" + items(f, true).size + ")") { videoTab = true; selected.clear(); show() }))
+                val list = items(f, videoTab)
+                root.addView(grid(3, list.size) { i ->
+                  val u = list[i]
+                  tile(u, (if (u in selected) "✅ " else "") + String.format("%03d", i + 1)).apply {
+                    setOnClickListener { if (selected.isEmpty()) open(u) else toggle(u) }
+                    setOnLongClickListener { toggle(u); true }
+                  }
+                }, LinearLayout.LayoutParams(-1, 0, 1f))
+                root.addView(if (selected.isEmpty()) button("📷  CAMERA") { camera() }
+                  else row(button("All") { selected.addAll(list); show() }, button("Share") { share() },
+                    button("Delete") { delete() }, button("✕") { selected.clear(); show() }))
+              }
+              setContentView(root)
+            }
+            private fun toggle(u: String) { if (!selected.remove(u)) selected.add(u); show() }
+            private fun back() { cur = -1; selected.clear(); save(); show() }
+            override fun onBackPressed() { if (cur >= 0) back() else super.onBackPressed() }
+
+            private fun camera() {
+              if (!allowed()) return askPermission()
+              prefs.edit().putLong("since", System.currentTimeMillis() / 1000).putInt("shoot", cur).apply()
+              try { startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)) }
+              catch (e: Exception) { Toast.makeText(this, "Camera app not found", 1).show() }
+            }
+            private fun open(u: String) = try {
+              startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(u), if (videoTab) "video/*" else "image/*").addFlags(1))
+            } catch (e: Exception) { Toast.makeText(this, "No app can open this", 0).show() }
+            private fun share() {
+              val i = Intent(Intent.ACTION_SEND_MULTIPLE).setType(if (videoTab) "video/*" else "image/*").addFlags(1)
+              i.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(selected.map { Uri.parse(it) }))
+              startActivity(Intent.createChooser(i, "Share"))
+            }
+            private fun delete() {
+              if (Build.VERSION.SDK_INT >= 30) {
+                val r = MediaStore.createDeleteRequest(contentResolver, selected.map { Uri.parse(it) })
+                startIntentSenderForResult(r.intentSender, 3, null, 0, 0, 0)
+              } else confirm("Delete " + selected.size + " from phone?") {
+                remove(selected.filter { try { contentResolver.delete(Uri.parse(it), null, null) > 0 } catch (e: Exception) { false } })
+              }
+            }
+            private fun confirm(msg: String, ok: () -> Unit) {
+              AlertDialog.Builder(this).setMessage(msg).setPositiveButton("Yes") { _, _ -> ok() }.setNegativeButton("No", null).show()
+            }
+            private fun askName(old: String, ok: (String) -> Unit) {
+              val e = EditText(this).apply { setText(old); hint = "Patil Wedding" }
+              AlertDialog.Builder(this).setTitle("Shoot name").setView(e)
+                .setPositiveButton("Save") { _, _ -> val n = e.text.toString().trim(); if (n.isNotEmpty()) ok(n) }
+                .setNegativeButton("Cancel", null).show()
+            }
+            private fun pick(code: Int, many: Boolean, types: Array<String>) = startActivityForResult(
+              Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_MIME_TYPES, types).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, many), code)
+            private fun menu() {
+              AlertDialog.Builder(this).setItems(arrayOf("Import (DSLR / Files)", "Change cover", "Rename", "Delete folder")) { _, w ->
+                when (w) {
+                  0 -> pick(1, true, arrayOf("image/*", "video/*"))
+                  1 -> pick(2, false, arrayOf("image/*"))
+                  2 -> askName(folder().getString("name")) { folder().put("name", it); save(); show() }
+                  else -> confirm("Delete folder? Photos and videos stay in Gallery.") {
+                    folders.remove(cur); prefs.edit().remove("since").apply(); back() }
+                }
+              }.show()
+            }
+
+            private fun copyToGallery(src: Uri): Pair<String, Boolean>? = try {
+              val type = contentResolver.getType(src) ?: "image/jpeg"
+              val video = type.startsWith("video")
+              var name = "OMI_" + System.currentTimeMillis()
+              contentResolver.query(src, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) name = it.getString(0) }
+              val v = ContentValues().apply {
+                put("_display_name", name); put("mime_type", type)
+                if (Build.VERSION.SDK_INT >= 29) put("relative_path", "DCIM/CinematicOMI")
+              }
+              val dest = contentResolver.insert(if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)!!
+              contentResolver.openInputStream(src)!!.use { a -> contentResolver.openOutputStream(dest)!!.use { a.copyTo(it) } }
+              dest.toString() to video
+            } catch (e: Exception) { null }
+
+            override fun onActivityResult(code: Int, result: Int, data: Intent?) {
+              if (result != RESULT_OK || cur < 0) return
+              if (code == 3) return remove(selected.toList())
+              val clip = data?.clipData
+              val uris = if (clip != null) (0 until clip.itemCount).map { clip.getItemAt(it).uri } else listOfNotNull(data?.data)
+              val f = folder()
+              Toast.makeText(this, "Please wait…", 0).show()
+              thread {
+                val done = uris.mapNotNull { copyToGallery(it) }
+                runOnUiThread {
+                  done.forEach { (u, video) -> if (code == 2) f.put("cover", u) else addItem(f, u, video) }
+                  save(); show()
+                  Toast.makeText(this, done.size.toString() + " / " + uris.size + " added", 0).show()
+                }
+              }
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CinematicOMI-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
